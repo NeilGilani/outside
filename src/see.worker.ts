@@ -8,7 +8,7 @@ import type { Det, Kind, Scene } from './types.ts';
 
 type In = { do: 'load'; base: string; cut: boolean; cpu: boolean } | { do: 'things' | 'scene'; id: number; pic: ImageBitmap } | { do: 'cut'; id: number; pic: ImageBitmap; pts: number[]; lab: number[]; box: number[] };
 const post = (m: object, t: Transferable[] = []) => (self as unknown as Worker).postMessage(m, t);
-let things: ort.InferenceSession, scene: ort.InferenceSession, enc: ort.InferenceSession | null = null, dec: ort.InferenceSession | null = null, gpu = false;
+let things: ort.InferenceSession, scene: ort.InferenceSession, enc: ort.InferenceSession | null = null, dec: ort.InferenceSession | null = null, gpu = false, busy = 0;
 
 /** models are kept on the device after the first visit, so the app also works with no signal */
 async function bytes(url: string, tell: (n: number) => void) {
@@ -29,10 +29,18 @@ async function load(base: string, wantCut: boolean, noGPU: boolean) {
   };
   things = await open('things', .33, .25, 21427122); await run(things, 'pixel_values', new Float32Array(3 * 640 * 640), 640);
   scene = await open('scene', .4, .58, 30693248); await run(scene, 'x', new Float32Array(3 * 512 * 512), 512);
-  post({ is: 'ready', gpu });
-  // exact outlines need a graphics chip; without one the app uses the scene labels for shape
-  if (gpu && wantCut) try { post({ is: 'cut-starting' }); enc = await open('cut-enc', 0, 1, 12170657); dec = await open('cut-dec', 0, 1, 16557892); await cut(blank(), [.5, .5], [1], [.5, .5, .5, .5]); post({ is: 'cut-ready' }); // the first run is slow while the chip prepares, so it happens here and not on the walk
-    } catch (e) { console.warn('Exact outlines are off:', e); enc = dec = null; post({ is: 'cut-ready' }); }
+  busy = performance.now(); post({ is: 'ready', gpu });
+  if (gpu && wantCut) void extra(base);
+}
+/** Exact outlines are an extra, and getting them ready takes a few seconds. The download never waits in line with the camera's looks, and the slow start waits until nobody is scanning, so the camera is never left blind. They need a graphics chip; without one the app uses the scene labels for shape */
+async function extra(base: string) {
+  try {
+    const [a, b] = [await bytes(new URL('models/cut-enc.onnx', base).href, () => { }), await bytes(new URL('models/cut-dec.onnx', base).href, () => { })]; while (performance.now() - busy < 4000) await new Promise(r => setTimeout(r, 500));
+    await (line = line.then(async () => {
+      try { post({ is: 'cut-starting' }); const o: ort.InferenceSession.SessionOptions = { executionProviders: ['webgpu', 'wasm'], graphOptimizationLevel: 'all' }; enc = await ort.InferenceSession.create(a, o); dec = await ort.InferenceSession.create(b, o); await cut(blank(), [.5, .5], [1], [.5, .5, .5, .5]); /* the first run is slow while the chip prepares, so it happens here and not on the walk */ }
+      catch (e) { console.warn('Exact outlines are off:', e); enc = dec = null; } post({ is: 'cut-ready' });
+    }));
+  } catch (e) { console.warn('Exact outlines are off:', e); }
 }
 const run = (s: ort.InferenceSession, name: string, d: Float32Array, n: number) => s.run({ [name]: new ort.Tensor('float32', d, [1, 3, n, n]) });
 
@@ -112,7 +120,7 @@ async function cut(pic: ImageBitmap, pts: number[], lab: number[], box: number[]
 let line: Promise<unknown> = Promise.resolve();
 // the runtime starts this same file again for each extra processor core; those copies must keep their own messages
 if (self.name !== 'em-pthread') self.onmessage = (e: MessageEvent<In>) => {
-  const m = e.data; line = line.then(async () => {
+  const m = e.data; busy = performance.now(); line = line.then(async () => {
     const t = performance.now();
     try {
       if (m.do === 'load') await load(m.base, m.cut, m.cpu);

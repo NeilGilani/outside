@@ -36,7 +36,7 @@ Everything runs in the browser, on the device's own graphics chip. No picture is
 | --- | --- |
 | D-FINE S (Objects365) | Finds benches, chairs, awnings, cones, people |
 | EfficientViT-Seg B2 (ADE20K) | Labels every part of the picture. This is how stairs, rails, doors, sky, and ceilings are found |
-| SlimSAM | Traces the exact edge of one object, when the camera is steady |
+| SlimSAM | Traces the exact edge of one object, when the camera is steady. It loads in the background and is ready from the second scan |
 
 On a MacBook with an M5 Pro, a look takes about 45 ms for the first two models together in Chrome, and about 70 ms in Safari's engine. Without a usable graphics chip it falls back to the processor: about 1.5 seconds on the first visit, half a second on later ones.
 
