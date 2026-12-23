@@ -3,7 +3,7 @@ import type { Box, Det, Scene } from './types.ts';
 import { Tracker, gather, shiftOf, trustOf } from './track.ts';
 type Msg = { is: string; id: number; done: number; dets: Det[]; people: number; who: number[][]; scene: Scene; map: Int8Array; poly: number[]; ms: number; gpu: boolean; of: string; why: string };
 export type LoadState = { done: number; ready: boolean; error?: string };
-const FLAG = 'outside-cut';
+const FLAG = 'outside-cut', EYES = 'outside-eyes';
 
 let worker: Worker | null = null, state: LoadState = { done: 0, ready: false }, cutReady = false, onGPU = false; const watchers = new Set<(s: LoadState) => void>(), waiting = new Map<number, (m: Msg) => void>(); let nextId = 1;
 /** starts fetching the models; safe to call early and often */
@@ -11,9 +11,11 @@ export function warm() {
   if (worker) return; worker = new Worker(new URL('./see.worker.ts', import.meta.url), { type: 'module' });
   // if tracing exact shapes ever crashed this phone's browser, it stays off from then on
   let safe = true; try { safe = localStorage.getItem(FLAG) !== 'trying'; } catch { /* private mode */ }
+  // if starting the graphics chip closed this page three times in the last hour, use the processor instead: slower, but it works
+  let tried = { n: 0, at: 0 }; try { tried = JSON.parse(localStorage.getItem(EYES) ?? 'null') ?? tried; if (Date.now() - tried.at > 36e5) tried.n = 0; localStorage.setItem(EYES, JSON.stringify({ n: tried.n + 1, at: Date.now() })); } catch { /* private mode */ }
   const tell = (p: Partial<LoadState>) => { state = { ...state, ...p }; watchers.forEach(f => f(state)); };
-  worker.onmessage = (e: MessageEvent<Msg>) => { const m = e.data; if (m.is === 'loading') { if (!state.ready) tell({ done: Math.min(1, m.done) }); } else if (m.is === 'ready') { onGPU = m.gpu; tell({ done: 1, ready: true }); if (import.meta.env.PROD && !m.gpu && !crossOriginIsolated) caches?.open('outside-cores').catch(() => { }); } else if (m.is === 'cut-starting') { try { localStorage.setItem(FLAG, 'trying'); } catch { /* */ } } else if (m.is === 'cut-ready') { cutReady = true; } else if (m.is === 'error' && m.of === 'load') tell({ error: m.why }); else { waiting.get(m.id)?.(m); waiting.delete(m.id); } };
-  worker.onerror = e => tell({ error: e.message || 'The camera helper could not start.' }); worker.postMessage({ do: 'load', base: new URL(import.meta.env.BASE_URL, location.href).href, cut: safe, cpu: new URLSearchParams(location.search).has('cpu') });
+  worker.onmessage = (e: MessageEvent<Msg>) => { const m = e.data; if (m.is === 'loading') { if (!state.ready) tell({ done: Math.min(1, m.done) }); } else if (m.is === 'ready') { onGPU = m.gpu; tell({ done: 1, ready: true }); if (m.gpu) try { localStorage.removeItem(EYES); } catch { /* */ } if (import.meta.env.PROD && !m.gpu && !crossOriginIsolated) caches?.open('outside-cores').catch(() => { }); } else if (m.is === 'cut-starting') { try { localStorage.setItem(FLAG, 'trying'); } catch { /* */ } } else if (m.is === 'cut-ready') { cutReady = true; } else if (m.is === 'error' && m.of === 'load') tell({ error: m.why }); else { waiting.get(m.id)?.(m); waiting.delete(m.id); } };
+  worker.onerror = e => tell({ error: e.message || 'The camera helper could not start.' }); worker.postMessage({ do: 'load', base: new URL(import.meta.env.BASE_URL, location.href).href, cut: safe, cpu: tried.n >= 3 || new URLSearchParams(location.search).has('cpu') });
 }
 export function retry() { worker?.terminate(); worker = null; state = { done: 0, ready: false }; waiting.clear(); warm(); }
 export const watchLoad = (f: (s: LoadState) => void) => { watchers.add(f); f(state); return () => { watchers.delete(f); }; };

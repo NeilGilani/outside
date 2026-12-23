@@ -2,64 +2,82 @@
 //   things: finds benches, chairs, awnings, cones and people     (D-FINE S, Objects365)
 //   scene:  labels every part of the picture, which is how stairs, doors, sky and ceilings are found   (EfficientViT B2, ADE20K)
 //   cut:    traces one object exactly     (SlimSAM)
-import * as ort from 'onnxruntime-web/webgpu';
+import type * as Ort from 'onnxruntime-web/webgpu';
+import { Net } from './engine.ts';
 import { outline } from './outline.ts';
 import type { Det, Kind, Scene } from './types.ts';
 
+let ort: typeof Ort;
+// Every iPhone browser uses Safari's engine, where the usual runtime needs over 2 GB and the phone closes the page. src/engine.ts runs the two seeing models there, and everywhere else, in about 140 MB
+const apple = /AppleWebKit/.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent);
 type In = { do: 'load'; base: string; cut: boolean; cpu: boolean } | { do: 'things' | 'scene'; id: number; pic: ImageBitmap } | { do: 'cut'; id: number; pic: ImageBitmap; pts: number[]; lab: number[]; box: number[] };
 const post = (m: object, t: Transferable[] = []) => (self as unknown as Worker).postMessage(m, t);
-let things: ort.InferenceSession, scene: ort.InferenceSession, enc: ort.InferenceSession | null = null, dec: ort.InferenceSession | null = null, gpu = false, busy = 0;
+let things: Ort.InferenceSession, scene: Ort.InferenceSession, eyes: { things: Net; scene: Net } | null = null, home = '', enc: Ort.InferenceSession | null = null, dec: Ort.InferenceSession | null = null, gpu = false, busy = 0;
 
 /** models are kept on the device after the first visit, so the app also works with no signal */
-async function bytes(url: string, tell: (n: number) => void) {
-  const box = 'caches' in self ? await caches.open('outside-models-1').catch(() => null) : null, had = await box?.match(url);
+async function bytes(url: string, tell: (n: number) => void, size = 0) {
+  const box = 'caches' in self ? await caches.open('outside-models-2').catch(() => null) : null, had = await box?.match(url);
   if (had) { const b = await had.arrayBuffer(); tell(b.byteLength); return b; }
-  const r = await fetch(url); if (!r.ok || !r.body) throw new Error('Could not load ' + url); const rd = r.body.getReader(), parts: Uint8Array[] = []; let n = 0;
-  for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; tell(n); }
-  const all = new Uint8Array(n); let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
-  box?.put(url, new Response(all.slice(0), { headers: { 'content-type': 'application/octet-stream' } })).catch(() => { }); return all.buffer as ArrayBuffer;
+  const r = await fetch(url); if (!r.ok || !r.body) throw new Error('Could not load ' + url); const rd = r.body.getReader(); let all = new Uint8Array(Math.max(size, 1024)), n = 0;
+  for (;;) { const { done, value } = await rd.read(); if (done) break; if (n + value.length > all.length) { const more = new Uint8Array(Math.max(n + value.length, Math.round(all.length * 1.5))); more.set(all.subarray(0, n)); all = more; } all.set(value, n); n += value.length; tell(n); }
+  if (n !== all.length) all = all.slice(0, n); await box?.put(url, new Response(all, { headers: { 'content-type': 'application/octet-stream' } })).catch(() => { }); return all.buffer as ArrayBuffer;
+}
+const SIZE = { things: 22015024, scene: 30662608 }, part = (f: string, from: number, share: number, size: number) => bytes(new URL(f, home).href, n => post({ is: 'loading', done: from + share * Math.min(1, n / size) }), size);
+/** opens both seeing models on the graphics chip. If the chip is ever taken away, as phones do in the background, they are opened again on the next look */
+async function openEyes() {
+  const ad = await (navigator as Navigator & { gpu?: GPU }).gpu?.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null); if (!ad || !ad.features.has('shader-f16')) return false;
+  const dev = await ad.requestDevice({ requiredFeatures: ['shader-f16'] }); let bad = ''; dev.onuncapturederror = e => { bad ||= e.error.message; };
+  const a = await Net.open(dev, await part('models/things.bin', 0, .42, SIZE.things)), b = await Net.open(dev, await part('models/scene.bin', .42, .56, SIZE.scene)); const flat = new Uint8Array(640 * 640 * 4).fill(128), L = (await a.run(flat)).logits; await b.run(flat.subarray(0, 512 * 512 * 4), 1, MEAN, STD);
+  if (bad || !L.every(Number.isFinite)) { dev.destroy(); console.warn('The graphics chip could not run the models:', bad); return false; }
+  eyes = { things: a, scene: b }; void dev.lost.then(() => { if (eyes?.things === a) eyes = null; }); return true;
 }
 async function load(base: string, wantCut: boolean, noGPU: boolean) {
-  // the runtime itself, then the models. All of it is kept, so the second visit needs no signal at all
-  ort.env.wasm.wasmBinary = await bytes(new URL('ort/ort-wasm-simd-threaded.asyncify.wasm', base).href, n => post({ is: 'loading', done: .25 * Math.min(1, n / 28747730) })); ort.env.logLevel = 'error'; 
-  const ad = await (navigator as Navigator & { gpu?: GPU }).gpu?.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null); gpu = !noGPU && !!ad && ad.features.has('shader-f16'); ort.env.wasm.numThreads = !gpu && self.crossOriginIsolated ? Math.min(4, Math.ceil((navigator.hardwareConcurrency || 2) / 2)) : 1;
-  const open = async (f: string, share: number, from: number, size: number) => {
-    const b = await bytes(new URL(`models/${f}.onnx`, base).href, n => post({ is: 'loading', done: from + share * .8 * Math.min(1, n / size) }));
-    const s = await ort.InferenceSession.create(b, { executionProviders: gpu ? ['webgpu', 'wasm'] : ['wasm'], graphOptimizationLevel: 'all' }); post({ is: 'loading', done: from + share }); return s;
-  };
-  things = await open('things', .33, .25, 21427122); await run(things, 'pixel_values', new Float32Array(3 * 640 * 640), 640);
-  scene = await open('scene', .4, .58, 30693248); await run(scene, 'x', new Float32Array(3 * 512 * 512), 512);
+  home = base; if ('caches' in self) caches.delete('outside-models-1').catch(() => { }); gpu = !noGPU && await openEyes().catch(e => { console.warn('The graphics chip could not be used:', e); return false; });
+  if (!gpu) {   // no usable graphics chip: the usual runtime on the processor, slower but the same models
+    ort = await import('onnxruntime-web/wasm') as unknown as typeof Ort; ort.env.wasm.wasmBinary = await part('ort/ort-wasm-simd-threaded.wasm', 0, .2, 14848852); ort.env.logLevel = 'error'; ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, Math.ceil((navigator.hardwareConcurrency || 2) / 2)) : 1;
+    const open = async (f: string, from: number, share: number, size: number) => ort.InferenceSession.create(await part(`models/${f}.onnx`, from, share, size), { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+    things = await open('things', .2, .35, 21427122); await run(things, 'pixel_values', new Float32Array(3 * 640 * 640), 640); scene = await open('scene', .55, .43, 30693248); await run(scene, 'x', new Float32Array(3 * 512 * 512), 512);
+  }
   busy = performance.now(); post({ is: 'ready', gpu });
-  if (gpu && wantCut) void extra(base);
+  if (gpu && wantCut && !apple) void extra(base);
 }
-/** Exact outlines are an extra, and getting them ready takes a few seconds. The download never waits in line with the camera's looks, and the slow start waits until nobody is scanning, so the camera is never left blind. They need a graphics chip; without one the app uses the scene labels for shape */
+/** Exact outlines are an extra, and getting them ready takes a few seconds. The download never waits in line with the camera's looks, and the slow start waits until nobody is scanning, so the camera is never left blind. They still use the usual runtime, so only a computer or an Android phone gets them */
 async function extra(base: string) {
   try {
+    ort = await import('onnxruntime-web/webgpu'); ort.env.wasm.wasmBinary = await bytes(new URL('ort/ort-wasm-simd-threaded.asyncify.wasm', base).href, () => { }, 28747738); ort.env.logLevel = 'error'; ort.env.wasm.numThreads = 1;
     const [a, b] = [await bytes(new URL('models/cut-enc.onnx', base).href, () => { }), await bytes(new URL('models/cut-dec.onnx', base).href, () => { })]; while (performance.now() - busy < 4000) await new Promise(r => setTimeout(r, 500));
     await (line = line.then(async () => {
-      try { post({ is: 'cut-starting' }); const o: ort.InferenceSession.SessionOptions = { executionProviders: ['webgpu', 'wasm'], graphOptimizationLevel: 'all' }; enc = await ort.InferenceSession.create(a, o); dec = await ort.InferenceSession.create(b, o); await cut(blank(), [.5, .5], [1], [.5, .5, .5, .5]); /* the first run is slow while the chip prepares, so it happens here and not on the walk */ }
+      try { post({ is: 'cut-starting' }); const o: Ort.InferenceSession.SessionOptions = { executionProviders: ['webgpu', 'wasm'], graphOptimizationLevel: 'all' }; enc = await ort.InferenceSession.create(a, o); dec = await ort.InferenceSession.create(b, o); await cut(blank(), [.5, .5], [1], [.5, .5, .5, .5]); /* the first run is slow while the chip prepares, so it happens here and not on the walk */ }
       catch (e) { console.warn('Exact outlines are off:', e); enc = dec = null; } post({ is: 'cut-ready' });
     }));
   } catch (e) { console.warn('Exact outlines are off:', e); }
 }
-const run = (s: ort.InferenceSession, name: string, d: Float32Array, n: number) => s.run({ [name]: new ort.Tensor('float32', d, [1, 3, n, n]) });
+const run = (s: Ort.InferenceSession, name: string, d: Float32Array, n: number) => s.run({ [name]: new ort.Tensor('float32', d, [1, 3, n, n]) });
 
 const blank = () => { const c = new OffscreenCanvas(8, 8); c.getContext('2d')!.fillRect(0, 0, 8, 8); return c.transferToImageBitmap(); };
 const pads = new Map<number, OffscreenCanvasRenderingContext2D>();
-function pixels(pic: ImageBitmap, n: number, mean = [0, 0, 0], std = [1, 1, 1], lift = true) {
+const MEAN = [.485, .456, .406], STD = [.229, .224, .225];
+/** the picture at the size a model wants. At night it is gently brightened before anything looks at it */
+function look(pic: ImageBitmap, n: number, lift = true) {
   let g = pads.get(n); if (!g) { g = new OffscreenCanvas(n, n).getContext('2d', { willReadFrequently: true })!; pads.set(n, g); }
-  g.imageSmoothingQuality = 'high'; g.drawImage(pic, 0, 0, n, n); pic.close(); const d = g.getImageData(0, 0, n, n).data, N = n * n, a = new Float32Array(N * 3);
-  // at night the picture is gently brightened before anything looks at it
-  let sum = 0, c0 = 0; for (let y = 0; y < n; y += 5) for (let x = n >> 2; x < n * .75; x += 5) { const i = (y * n + x) * 4; sum += d[i] * .3 + d[i + 1] * .59 + d[i + 2] * .11; c0++; } const m = sum / c0, k = lift && m < 62 ? Math.min(.75, .45 + m / 200) : 1;
-  const T = new Float32Array(256); for (let i = 0; i < 256; i++) T[i] = k === 1 ? i / 255 : Math.pow(i / 255, k);
+  g.imageSmoothingQuality = 'high'; g.drawImage(pic, 0, 0, n, n); pic.close(); const d = g.getImageData(0, 0, n, n).data;
+  let sum = 0, c0 = 0; for (let y = 0; y < n; y += 5) for (let x = n >> 2; x < n * .75; x += 5) { const i = (y * n + x) * 4; sum += d[i] * .3 + d[i + 1] * .59 + d[i + 2] * .11; c0++; } const m = sum / c0; return { d, k: lift && m < 62 ? Math.min(.75, .45 + m / 200) : 1 };
+}
+function pixels(pic: ImageBitmap, n: number, mean = [0, 0, 0], std = [1, 1, 1], lift = true) {
+  const { d, k } = look(pic, n, lift), N = n * n, a = new Float32Array(N * 3), T = new Float32Array(256); for (let i = 0; i < 256; i++) T[i] = k === 1 ? i / 255 : Math.pow(i / 255, k);
   for (let c = 0; c < 3; c++) { const M = mean[c], S = 1 / std[c]; for (let i = 0, j = c * N; i < N; i++, j++) a[j] = (T[d[i * 4 + c]] - M) * S; } return a;
+}
+/** one look with one model, on whichever part of the device is doing the seeing */
+async function sees(what: 'things' | 'scene', pic: ImageBitmap): Promise<Record<string, Float32Array>> {
+  const n = what === 'things' ? 640 : 512; if (gpu) { if (!eyes && !await openEyes()) throw new Error('The graphics chip is not available right now.'); const { d, k } = look(pic, n); return what === 'things' ? eyes!.things.run(d, k) : eyes!.scene.run(d, k, MEAN, STD); }
+  const r = await (what === 'things' ? run(things, 'pixel_values', pixels(pic, n), n) : run(scene, 'x', pixels(pic, n), n)); return Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v.data as Float32Array]));
 }
 
 // the few Objects365 labels that matter on a walk, and how sure the model has to be before it is even mentioned
 const WANT: Record<number, [Kind | 'person', number, string]> = { 1: ['person', .45, ''], 3: ['chair', .45, 'Chair'], 48: ['chair', .5, 'Stool'], 51: ['bench', .5, 'Sofa'], 25: ['bench', .32, 'Bench'], 75: ['cover', .42, 'Awning'], 78: ['cover', .5, 'Canopy'], 67: ['block', .45, 'Cone'], 253: ['block', .5, 'Barrier'] };
 const KEYS = Object.keys(WANT).map(Number), logit = (p: number) => Math.log(p / (1 - p)), LOW = KEYS.map(k => logit(WANT[k][1]));
 async function seeThings(pic: ImageBitmap) {
-  const r = await run(things, 'pixel_values', pixels(pic, 640), 640), L = r.logits.data as Float32Array, B = r.pred_boxes.data as Float32Array, out: Det[] = []; let people = 0; const who: number[][] = [];
+  const { logits: L, pred_boxes: B } = await sees('things', pic), out: Det[] = []; let people = 0; const who: number[][] = [];
   for (let q = 0; q < 300; q++) {
     let best = -1, top = -9; for (let i = 0; i < KEYS.length; i++) { const v = L[q * 366 + KEYS[i]]; if (v > LOW[i] && v > top) { top = v; best = i; } } if (best < 0) continue;
     let any = -9; for (let c = 1; c < 366; c++) if (L[q * 366 + c] > any) any = L[q * 366 + c]; if (any > top + .4) continue;      // it looks more like something else
@@ -74,7 +92,7 @@ const iou = (a: Det['box'], b: Det['box']) => { const w = Math.min(a.x + a.w / 2
 const G = 64, GG = G * G, enum_ = { seat: 0, stairs: 1, escalator: 2, cover: 3, ceiling: 4, door: 5, rail: 6, path: 7, road: 8, sky: 9, person: 10, water: 11, fence: 12, ground: 13 } as const;
 const PARTS: [keyof typeof enum_, Kind, number, number][] = [['stairs', 'stairs', .006, .36], ['escalator', 'escalator', .008, .4], ['cover', 'cover', .014, .42], ['door', 'door', .014, .46]];
 async function seeScene(pic: ImageBitmap) {
-  const r = await run(scene, 'x', pixels(pic, 512), 512), Y = r.y.data as Float32Array, win = new Int8Array(GG); const share = new Float32Array(14);
+  const { y: Y } = await sees('scene', pic), win = new Int8Array(GG); const share = new Float32Array(14);
   for (let i = 0; i < GG; i++) { let b = -1, t = .34; for (let c = 0; c < 14; c++) { const v = Y[c * GG + i]; if (v > t) { t = v; b = c; } } win[i] = b; if (b >= 0) share[b] += 1 / GG; }
   const dets: Det[] = [];
   for (const [g, kind, min, sure] of PARTS) {
@@ -106,7 +124,7 @@ function clean(p: number[], [, , bw, bh]: number[]) {
 /** traces the one thing at these points; returns nothing rather than a bad outline */
 async function cut(pic: ImageBitmap, pts: number[], lab: number[], box: number[]) {
   if (!enc || !dec) { pic.close(); return []; }
-  const e = await run(enc, 'pixel_values', pixels(pic, 1024, [.485, .456, .406], [.229, .224, .225]), 1024);
+  const e = await run(enc, 'pixel_values', pixels(pic, 1024, MEAN, STD), 1024);
   const r = await dec.run({ input_points: new ort.Tensor('float32', new Float32Array(pts.map(v => v * 1024)), [1, 1, lab.length, 2]), input_labels: new ort.Tensor('int64', BigInt64Array.from(lab.map(BigInt)), [1, 1, lab.length]), image_embeddings: e.image_embeddings, image_positional_embeddings: e.image_positional_embeddings });
   const M = r.pred_masks.data as Float32Array, Q = r.iou_scores.data as Float32Array, [bx, by, bw, bh] = box; let best = -1, top = .34, soft: Float32Array | null = null;
   for (let c = 0; c < Q.length; c++) {

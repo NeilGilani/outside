@@ -25,8 +25,12 @@ export class Walk {
     const ask = async (E: unknown) => { const f = (E as { requestPermission?: () => Promise<string> })?.requestPermission; if (f) try { return await f.call(E) === 'granted'; } catch { return false; } return true; };
     const [a, b] = await Promise.all([ask(globalThis.DeviceMotionEvent), ask(globalThis.DeviceOrientationEvent)]); return a && b;
   }
+  private had = 0;
+  /** the walk so far, and picking it up again after the page was closed */
+  keep() { return { path: this.path, d: this.d, t: this.now, moved: this.moved, gps: this.gps, fix: this.fix }; }
+  resume(w: ReturnType<Walk['keep']>) { this.path = w.path; this.d = w.d; this.moved = w.moved; this.gps = w.gps; this.fix = w.fix; this.had = w.t; this.over = w.path.at(-1)?.o ?? 0; this.t0 = performance.now() - w.t * 1000; }
   start() {
-    this.t0 = performance.now(); const mo = (e: DeviceMotionEvent) => { const a = e.accelerationIncludingGravity; if (!a || a.x === null) return; this.steps.feed(a.x ?? 0, a.y ?? 0, a.z ?? 0, performance.now()); if (this.steps.n > this.counted) { const k = this.steps.n - this.counted; this.counted = this.steps.n; this.moved = true; this.go(k * this.stride); } };
+    this.t0 = performance.now() - this.had * 1000; const mo = (e: DeviceMotionEvent) => { const a = e.accelerationIncludingGravity; if (!a || a.x === null) return; this.steps.feed(a.x ?? 0, a.y ?? 0, a.z ?? 0, performance.now()); if (this.steps.n > this.counted) { const k = this.steps.n - this.counted; this.counted = this.steps.n; this.moved = true; this.go(k * this.stride); } };
     const or = (e: DeviceOrientationEvent) => { if (e.alpha === null || e.beta === null || e.gamma === null) return; const q = aim(e.alpha, e.beta, e.gamma), k = this.sm ? .15 : 1, s = this.sm ?? [0, 0]; this.sm = [s[0] + (Math.sin(q.head) - s[0]) * k, s[1] + (Math.cos(q.head) - s[1]) * k]; this.head = Math.atan2(this.sm[0], this.sm[1]); this.pitch += (q.pitch - this.pitch) * (this.turned ? .3 : 1); this.turned = true; };
     addEventListener('devicemotion', mo); addEventListener('deviceorientation', or); this.off.push(() => removeEventListener('devicemotion', mo), () => removeEventListener('deviceorientation', or));
   }

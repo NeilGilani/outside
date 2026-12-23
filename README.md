@@ -22,7 +22,7 @@ npm run build
 npm start
 ```
 
-Then open http://localhost:4800. The first visit downloads about 110 MB of models. After that it opens and sees with no signal.
+Then open http://localhost:4800. The first visit downloads about 53 MB of models, and on a computer another 57 MB in the background for exact outlines. After that it opens and sees with no signal.
 
 - A phone only allows the camera on an `https` page.
 - No camera, or can't walk right now? Choose **Use a video of the walk instead**.
@@ -36,9 +36,13 @@ Everything runs in the browser, on the device's own graphics chip. No picture is
 | --- | --- |
 | D-FINE S (Objects365) | Finds benches, chairs, awnings, cones, people |
 | EfficientViT-Seg B2 (ADE20K) | Labels every part of the picture. This is how stairs, rails, doors, sky, and ceilings are found |
-| SlimSAM | Traces the exact edge of one object, when the camera is steady. It loads in the background and is ready from the second scan |
+| SlimSAM | Traces the exact edge of one object, when the camera is steady. Computers and Android phones only. It loads in the background and is ready from the second scan |
 
-On a MacBook with an M5 Pro, a look takes about 45 ms for the first two models together in Chrome, and about 70 ms in Safari's engine. Without a usable graphics chip it falls back to the processor: about 1.5 seconds on the first visit, half a second on later ones.
+The first two models run on a small WebGPU engine written for this project ([src/engine.ts](src/engine.ts)). The usual runtime needs more than 2 GB of memory in Safari's engine, which every iPhone browser uses, and iPhones close a page long before that. [tools/pack.py](tools/pack.py) turns each model into a list of steps and its weights, and the engine runs each step as a short graphics program. On test pictures its finds match the original models to within 0.02 in score. Both models together take about 140 MB.
+
+On a MacBook with an M5 Pro, one look with each model takes about 35 ms in total, in Chrome and in Safari's engine. Without a usable graphics chip the app falls back to the processor, which takes one to two seconds on the first visit and is only good for a slow, careful scan.
+
+If the phone closes the page in the middle of a walk, the walk is still there when it opens again.
 
 Between looks, the app measures how the camera moved and moves the outlines with it.
 
