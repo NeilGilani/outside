@@ -1,7 +1,0 @@
-import { createHash } from 'node:crypto'; import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { defineConfig, type Plugin } from 'vite';
-/** the model runtime is served once, from public/ort. This drops the second copy the bundler would add */
-const oneRuntime: Plugin = { name: 'one-runtime', apply: 'build', generateBundle(_, b) { for (const k of Object.keys(b)) if (/ort-wasm.*\.wasm$/.test(k)) delete b[k]; } };
-/** tells the service worker exactly which files make up this build, so one visit is enough to work offline */
-const keepList: Plugin = { name: 'keep-list', apply: 'build', closeBundle() { const all = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap(f => f.isDirectory() ? all(d + '/' + f.name) : [d + '/' + f.name]), files = all('dist').map(f => f.slice(5)).filter(f => !/^(models|ort)\/|sw\.js$|\.woff$|latin-ext|index\.html$|walk\./.test(f)).sort(), sw = readFileSync('dist/sw.js', 'utf8'), mark = createHash('sha1').update(files.join() + readFileSync('dist/index.html', 'utf8')).digest('hex').slice(0, 10); writeFileSync('dist/sw.js', sw.replace('outside-shell-dev', 'outside-shell-' + mark).replace('/* files */', files.map(f => JSON.stringify('./' + f)).join(', '))); } };
-export default defineConfig({ base: './', plugins: [oneRuntime, keepList], optimizeDeps: { exclude: ['onnxruntime-web'] }, worker: { format: 'es', plugins: () => [oneRuntime] }, server: { port: 4810, host: '127.0.0.1' }, build: { target: 'es2022', chunkSizeWarningLimit: 900 } });
